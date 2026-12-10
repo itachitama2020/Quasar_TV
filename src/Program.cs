@@ -23,8 +23,8 @@ using Windows.UI.Composition.Desktop;
 [assembly: AssemblyCopyright("مبني على WinMira © 2026 AldoTN · GPL-3.0-or-later")]
 [assembly: AssemblyDescription("كوازار لعرض شاشة الهاتف لاسلكيًا")]
 [assembly: AssemblyProduct("Quasar_TV")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace WinMira
 {
@@ -190,6 +190,7 @@ namespace WinMira
         public string Name = "%COMPUTERNAME%";
         public bool OnTop, LockSize, FitPortrait, Muted;
         public bool RememberSize = true;
+        public StreamQuality Quality;
         public int WindowWidth = 410, WindowHeight = 690, Brightness = 100;
         internal static string DataDirectory { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Quasar_TV_WinMira"); } }
         public volatile AuthMode Auth = AuthMode.Approve;
@@ -278,6 +279,11 @@ namespace WinMira
                 else if (key == "locked") s.LockSize = val == "true";
                 else if (key == "remember") s.RememberSize = val != "false";
                 else if (key == "fitportrait") s.FitPortrait = val == "true";
+                else if (key == "quality")
+                {
+                    StreamQuality quality;
+                    if (Enum.TryParse(val, true, out quality) && Enum.IsDefined(typeof(StreamQuality), quality)) s.Quality = quality;
+                }
                 else if (key == "muted") s.Muted = val == "true";
                 else if (key == "width") s.WindowWidth = BoundedNumber(val, 260, 5000, s.WindowWidth);
                 else if (key == "height") s.WindowHeight = BoundedNumber(val, 300, 5000, s.WindowHeight);
@@ -310,6 +316,7 @@ namespace WinMira
                 "locked=" + LockSize,
                 "remember=" + RememberSize,
                 "fitportrait=" + FitPortrait,
+                "quality=" + Quality,
                 "muted=" + Muted,
                 "width=" + WindowWidth,
                 "height=" + WindowHeight,
@@ -450,7 +457,13 @@ namespace WinMira
         readonly System.Windows.Forms.Timer playbackCheck;
         readonly PlaybackHealth playbackHealth = new PlaybackHealth();
         int playbackId;
-        bool stabilityRequested;
+        MiracastReceiverConnection playbackConnection;
+        StreamQuality? requestedQuality;
+        StreamQuality desiredQuality;
+        bool qualityPending;
+        int qualityAttempts, lastQualityAttempt;
+        Windows.Graphics.SizeInt32 originalFormat;
+        int originalBitrate;
 
         // worker thread
         MiracastReceiver receiver;
@@ -965,7 +978,13 @@ namespace WinMira
                 var current = new MediaPlayer();
                 player = current;
                 playbackId = id;
-                stabilityRequested = false;
+                playbackConnection = conn;
+                requestedQuality = null;
+                desiredQuality = settings.Quality == StreamQuality.Full1080 && stable ? StreamQuality.Smooth720 : settings.Quality;
+                qualityPending = false;
+                qualityAttempts = lastQualityAttempt = 0;
+                originalFormat = default(Windows.Graphics.SizeInt32);
+                originalBitrate = 0;
                 playbackHealth.Reset(Environment.TickCount);
                 current.CommandManager.IsEnabled = false;
                 current.RealTimePlayback = true;
@@ -978,45 +997,76 @@ namespace WinMira
                 {
                     if (ReferenceEquals(current, player) && IsCurrentConnection(id)) RecoverPlayback(id, "stream ended");
                 });
-                current.PlaybackSession.NaturalVideoSizeChanged += (ps, _) => Log.Write("video: " + ps.NaturalVideoWidth + "x" + ps.NaturalVideoHeight);
+                current.PlaybackSession.NaturalVideoSizeChanged += (ps, _) =>
+                {
+                    uint width = ps.NaturalVideoWidth, height = ps.NaturalVideoHeight;
+                    Log.Write("video: " + width + "x" + height);
+                    Ui("video resolution", () =>
+                    {
+                        if (ReferenceEquals(player, current) && settingsPanel != null) settingsPanel.SetIncomingResolution(width, height);
+                    });
+                };
                 current.Source = source;
                 video.Attach(current, name);
                 video.ShowVideo();
                 current.Play();
                 playbackCheck.Start();
-                if (stable) RequestStableVideo(conn, id);
             }
             catch (Exception error) { RecoverPlayback(id, "media startup: " + error); }
         }
 
-        void RequestStableVideo(MiracastReceiverConnection conn, int id)
+        void RequestVideoQuality(int id)
         {
-            if (stabilityRequested) return;
-            stabilityRequested = true;
+            if (playbackConnection == null || qualityPending || requestedQuality == desiredQuality || qualityAttempts >= 4) return;
+            int now = Environment.TickCount;
+            if (qualityAttempts > 0 && unchecked(now - lastQualityAttempt) < 3000) return;
+            qualityAttempts++;
+            lastQualityAttempt = now;
+            qualityPending = true;
+            StreamQuality candidate = desiredQuality;
             try
             {
-                var stream = conn.StreamControl;
+                var stream = playbackConnection.StreamControl;
                 var request = stream.GetVideoStreamSettingsAsync();
                 request.Completed = (read, state) => Ui("stream quality", () =>
                 {
                     if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
-                    if (state != Windows.Foundation.AsyncStatus.Completed) { Log.Write("read stream format: " + state); return; }
-                    var format = read.GetResults();
-                    Windows.Graphics.SizeInt32 size;
-                    int rate;
-                    if (!PlaybackHealth.Reduce(format.Size, format.Bitrate, out size, out rate)) return;
-                    format.Size = size;
-                    format.Bitrate = rate;
-                    var change = stream.SuggestVideoStreamSettingsAsync(format);
-                    change.Completed = (_, outcome) =>
+                    qualityPending = false;
+                    if (state != Windows.Foundation.AsyncStatus.Completed || desiredQuality != candidate) return;
+                    try
                     {
-                        if (!exiting && IsCurrentConnection(id)) Log.Write("stable video suggestion " + size + ", " + rate + " bps: " + outcome);
-                    };
+                        var format = read.GetResults();
+                        if (format.Size.Width <= 0 || format.Size.Height <= 0) return;
+                        if (originalFormat.Width == 0) { originalFormat = format.Size; originalBitrate = format.Bitrate; }
+                        Windows.Graphics.SizeInt32 size;
+                        int rate;
+                        if (!PlaybackHealth.LimitFormat(originalFormat, originalBitrate, candidate, out size, out rate)) return;
+                        if (format.Size.Width == size.Width && format.Size.Height == size.Height && format.Bitrate == rate)
+                        {
+                            requestedQuality = candidate;
+                            Log.Write("video already within " + candidate + ": " + format.Size.Width + "x" + format.Size.Height);
+                            return;
+                        }
+                        format.Size = size;
+                        format.Bitrate = rate;
+                        var change = stream.SuggestVideoStreamSettingsAsync(format);
+                        qualityPending = true;
+                        change.Completed = (_, outcome) => Ui("quality response", () =>
+                        {
+                            if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
+                            qualityPending = false;
+                            Log.Write("video quality suggestion " + candidate + " " + size.Width + "x" + size.Height + ", " + rate + " bps: " + outcome);
+                            if (outcome != Windows.Foundation.AsyncStatus.Completed) return;
+                            requestedQuality = candidate;
+                        });
+                    }
+                    catch (Exception error) { qualityPending = false; Log.Write("video quality suggestion: " + error.Message); }
                 });
             }
             catch (Exception error)
             {
-                if (!exiting && IsCurrentConnection(id)) Log.Write("stable video suggestion: " + error.Message);
+                qualityPending = false;
+                if (!exiting && IsCurrentConnection(id)) Log.Write("video quality request: " + error.Message);
             }
         }
 
@@ -1027,20 +1077,13 @@ namespace WinMira
             {
                 var playback = player.PlaybackSession;
                 var result = playbackHealth.Observe(Environment.TickCount, playback.PlaybackState, playback.Position);
-                if (result == PlaybackCondition.Stalled) RecoverPlayback(playbackId, "playback stopped progressing");
-                else if (result == PlaybackCondition.Slow && !stabilityRequested)
+                if (result == PlaybackCondition.Stalled) { RecoverPlayback(playbackId, "playback stopped progressing"); return; }
+                if (result == PlaybackCondition.Slow && desiredQuality == StreamQuality.Full1080 && settings.Quality == StreamQuality.Full1080)
                 {
-                    int id = playbackId;
-                    worker.Post("stream quality", () =>
-                    {
-                        if (id != connectionId || connection == null) return;
-                        var current = connection;
-                        Ui("stream quality", () =>
-                        {
-                            if (player != null && playbackId == id && IsCurrentConnection(id)) RequestStableVideo(current, id);
-                        });
-                    });
+                    desiredQuality = StreamQuality.Smooth720;
+                    qualityAttempts = 0;
                 }
+                if (playback.NaturalVideoWidth > 0 || result == PlaybackCondition.Slow) RequestVideoQuality(playbackId);
             }
             catch (Exception error) { RecoverPlayback(playbackId, "playback status: " + error.Message); }
         }
@@ -1063,6 +1106,8 @@ namespace WinMira
         void StopVideo()
         {
             playbackCheck.Stop();
+            playbackConnection = null;
+            if (settingsPanel != null) settingsPanel.SetIncomingResolution(0, 0);
             video.Detach();
             if (player == null) return;
             var previous = player;
@@ -1112,6 +1157,7 @@ namespace WinMira
         bool ApplyChanges(Settings changes, bool startWithWindows)
         {
             bool receiverChanged = changes.DisplayName != settings.DisplayName || changes.Auth != settings.Auth;
+            bool qualityChanged = changes.Quality != settings.Quality;
             try { changes.Save(); }
             catch (Exception ex) { Log.Write("settings save failed: " + ex.Message); return false; }
             settings.Name = changes.Name;
@@ -1123,10 +1169,16 @@ namespace WinMira
             settings.FitPortrait = changes.FitPortrait;
             settings.Muted = changes.Muted;
             settings.Brightness = changes.Brightness;
+            settings.Quality = changes.Quality;
             if (!Startup.InTempFolder && startWithWindows != Settings.StartWithWindows) Settings.StartWithWindows = startWithWindows;
             video.PreviewBrightness(null);
             video.ApplyWindowOptions();
             video.SetMute(settings.Muted);
+            if (qualityChanged && player != null)
+            {
+                desiredQuality = changes.Quality;
+                qualityAttempts = 0;
+            }
             if (receiverChanged) worker.Post("apply new settings", () =>
             {
                 receiverSettingsPending = true;
@@ -1144,6 +1196,11 @@ namespace WinMira
                 settingsPanel.SaveRequested = ApplyChanges;
                 settingsPanel.PreviewBrightness += video.PreviewBrightness;
                 settingsPanel.UpdateRequested += UpdateApplication;
+                if (player != null)
+                {
+                    var session = player.PlaybackSession;
+                    settingsPanel.SetIncomingResolution(session.NaturalVideoWidth, session.NaturalVideoHeight);
+                }
             }
             video.ToggleSettings(settingsPanel);
         }

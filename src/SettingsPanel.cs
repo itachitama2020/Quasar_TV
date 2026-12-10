@@ -15,11 +15,11 @@ namespace WinMira
         readonly Panel scroll;
         readonly TableLayoutPanel rows;
         readonly TextBox receiverName;
-        readonly ComboBox auth;
+        readonly ComboBox auth, quality;
         readonly ListBox blocked;
         readonly CheckBox start, fit, remember, locked, top, mute;
         readonly TrackBar light;
-        readonly Label percent, feedback;
+        readonly Label percent, feedback, receivedFormat;
         readonly Label updateNote;
         readonly Button update;
         readonly Panel actions;
@@ -67,6 +67,13 @@ namespace WinMira
             Add(display, light);
             Add(display, VideoForm.UiButton("إعادة السطوع إلى ١٠٠٪", () => light.Value = 100));
 
+            var stream = Section("جودة البث");
+            quality = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "دقّة البث المطلوبة", RightToLeft = RightToLeft.Yes };
+            quality.Items.AddRange(new object[] { "1080p · دقّة أعلى", "720p · دقّة متوازنة", "480p · حمل أقل", "360p · أقل حمل" });
+            Add(stream, quality);
+            receivedFormat = LabelFor("تظهر دقّة الفيديو المستلمة عند الاتصال.", 9, false);
+            Add(stream, receivedFormat);
+
             var receiver = Section("الاتصال");
             Add(receiver, LabelFor("اسم الحاسوب في Smart View", 10, false));
             receiverName = new TextBox { MaxLength = 50, AccessibleName = "اسم الحاسوب في Smart View", RightToLeft = RightToLeft.Yes };
@@ -113,6 +120,7 @@ namespace WinMira
 
             foreach (var box in new[] { top, locked, remember, fit, mute, start }) box.CheckedChanged += (_, __) => Changed();
             auth.SelectedIndexChanged += (_, __) => Changed();
+            quality.SelectedIndexChanged += (_, __) => Changed();
             receiverName.TextChanged += (_, __) => Changed();
             light.ValueChanged += (_, __) =>
             {
@@ -168,6 +176,7 @@ namespace WinMira
             light.Value = settings.Brightness;
             receiverName.Text = settings.Name;
             auth.SelectedIndex = (int)settings.Auth;
+            quality.SelectedIndex = (int)settings.Quality;
             blocked.Items.Clear();
             foreach (var device in settings.BlockedList) blocked.Items.Add(device);
             initialStartup = start.Checked = Settings.StartWithWindows;
@@ -187,6 +196,7 @@ namespace WinMira
             actions.Visible = top.Checked != settings.OnTop || locked.Checked != settings.LockSize || remember.Checked != settings.RememberSize
                 || fit.Checked != settings.FitPortrait || mute.Checked != settings.Muted || light.Value != settings.Brightness
                 || ReceiverName != settings.Name || auth.SelectedIndex != (int)settings.Auth || start.Checked != initialStartup
+                || quality.SelectedIndex != (int)settings.Quality
                 || !blocked.Items.Cast<BlockedDevice>().SequenceEqual(settings.BlockedList);
         }
 
@@ -195,6 +205,7 @@ namespace WinMira
             var changes = new Settings { OnTop = top.Checked, LockSize = locked.Checked, RememberSize = remember.Checked,
                 FitPortrait = fit.Checked, Muted = mute.Checked, Brightness = light.Value, Name = ReceiverName,
                 Auth = (AuthMode)auth.SelectedIndex, BlockedList = blocked.Items.Cast<BlockedDevice>().ToList(),
+                Quality = (StreamQuality)quality.SelectedIndex,
                 WindowWidth = settings.WindowWidth, WindowHeight = settings.WindowHeight };
             if (SaveRequested == null || !SaveRequested(changes, start.Checked))
             {
@@ -210,6 +221,12 @@ namespace WinMira
             updateNote.Text = message;
             update.Text = install ? "ثبّت التحديث وأعد التشغيل" : "التحقق من تحديث";
             update.Enabled = !busy;
+        }
+
+        internal void SetIncomingResolution(uint width, uint height)
+        {
+            receivedFormat.Text = width > 0 && height > 0 ? "الدقّة المستلمة " + Math.Min(width, height) + "p (" + width + "×" + height + ")"
+                : "تظهر دقّة الفيديو المستلمة عند الاتصال.";
         }
 
         public bool PreFilterMessage(ref Message message)

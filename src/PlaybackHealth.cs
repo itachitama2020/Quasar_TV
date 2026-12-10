@@ -5,6 +5,7 @@ using Windows.Media.Playback;
 namespace WinMira
 {
     internal enum PlaybackCondition { Normal, Slow, Stalled }
+    internal enum StreamQuality { Full1080, Smooth720, Smooth480, Smooth360 }
 
     internal sealed class PlaybackHealth
     {
@@ -48,17 +49,26 @@ namespace WinMira
             return quiet >= 5000 ? PlaybackCondition.Slow : PlaybackCondition.Normal;
         }
 
-        public static bool Reduce(SizeInt32 size, int bitrate, out SizeInt32 suggestedSize, out int suggestedRate)
+        public static bool LimitFormat(SizeInt32 size, int bitrate, StreamQuality quality, out SizeInt32 suggestedSize, out int suggestedRate)
         {
             suggestedSize = size;
             suggestedRate = bitrate;
             if (size.Width <= 0 || size.Height <= 0) return false;
-            double factor = Math.Min(1, Math.Min(1280d / Math.Max(size.Width, size.Height), 720d / Math.Min(size.Width, size.Height)));
+            int maxLongEdge, maxShortEdge, maxRate;
+            switch (quality)
+            {
+                case StreamQuality.Smooth360: maxLongEdge = 640; maxShortEdge = 360; maxRate = 1200000; break;
+                case StreamQuality.Smooth480: maxLongEdge = 854; maxShortEdge = 480; maxRate = 2400000; break;
+                case StreamQuality.Smooth720: maxLongEdge = 1280; maxShortEdge = 720; maxRate = 4500000; break;
+                default: maxLongEdge = 1920; maxShortEdge = 1080; maxRate = bitrate > 0 ? bitrate : 8000000; break;
+            }
+            double factor = Math.Min(1, Math.Min((double)maxLongEdge / Math.Max(size.Width, size.Height),
+                (double)maxShortEdge / Math.Min(size.Width, size.Height)));
             if (factor < 1)
-                suggestedSize = new SizeInt32 { Width = Math.Max(2, 2 * (int)Math.Floor(size.Width * factor / 2)),
-                    Height = Math.Max(2, 2 * (int)Math.Floor(size.Height * factor / 2)) };
-            suggestedRate = bitrate > 0 ? Math.Min(bitrate, 4500000) : 4500000;
-            return factor < 1 || suggestedRate != bitrate;
+                suggestedSize = new SizeInt32 { Width = Math.Max(2, 2 * (int)Math.Round(size.Width * factor / 2)),
+                    Height = Math.Max(2, 2 * (int)Math.Round(size.Height * factor / 2)) };
+            suggestedRate = bitrate > 0 ? Math.Min(bitrate, maxRate) : maxRate;
+            return true;
         }
     }
 }

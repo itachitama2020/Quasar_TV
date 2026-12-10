@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- classic project, builds with the msbuild that comes with windows, c# 5. warning msb3644 is expected -->
+<Project ToolsVersion="4.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>Quasar_TV</AssemblyName>
+    <RootNamespace>WinMira</RootNamespace>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <ApplicationIcon>assets\app.ico</ApplicationIcon>
+    <OutputPath>.\</OutputPath>
+    <IntermediateOutputPath>obj\</IntermediateOutputPath>
+    <FrameworkDir>$(WINDIR)\Microsoft.NET\Framework64\v4.0.30319</FrameworkDir>
+    <WinMetadata>$(WINDIR)\System32\WinMetadata</WinMetadata>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src\*.cs" />
+  </ItemGroup>
+
+  <!-- the code looks these up by name -->
+  <ItemGroup>
+    <EmbeddedResource Include="assets\app.ico"><LogicalName>app.ico</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="assets\logo.png"><LogicalName>logo.png</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="assets\logo-white.png"><LogicalName>logo-white.png</LogicalName></EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Numerics" />
+    <!-- needed to use winrt from .net framework -->
+    <Reference Include="System.Runtime"><HintPath>$(FrameworkDir)\System.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Runtime.WindowsRuntime"><HintPath>$(FrameworkDir)\System.Runtime.WindowsRuntime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Runtime.InteropServices.WindowsRuntime"><HintPath>$(FrameworkDir)\System.Runtime.InteropServices.WindowsRuntime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Numerics.Vectors"><HintPath>$(FrameworkDir)\System.Numerics.Vectors.dll</HintPath><Private>false</Private></Reference>
+    <!-- winrt apis straight from windows -->
+    <Reference Include="Windows.Foundation"><HintPath>$(WinMetadata)\Windows.Foundation.winmd</HintPath><Private>false</Private></Reference>
+    <Reference Include="Windows.Graphics"><HintPath>$(WinMetadata)\Windows.Graphics.winmd</HintPath><Private>false</Private></Reference>
+    <Reference Include="Windows.Media"><HintPath>$(WinMetadata)\Windows.Media.winmd</HintPath><Private>false</Private></Reference>
+    <Reference Include="Windows.UI"><HintPath>$(WinMetadata)\Windows.UI.winmd</HintPath><Private>false</Private></Reference>
+    <Reference Include="Windows.Devices"><HintPath>$(WinMetadata)\Windows.Devices.winmd</HintPath><Private>false</Private></Reference>
+    <Reference Include="Windows.ApplicationModel"><HintPath>$(WinMetadata)\Windows.ApplicationModel.winmd</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

@@ -12,7 +12,8 @@ namespace WinMira
     {
         public event Action EndRequested, SettingsRequested, ExitRequested, SessionEnding;
         readonly Panel body, display;
-        readonly Label title, detail;
+        readonly Label title, detail, notice;
+        readonly Timer noticeTimer;
         readonly Panel waiting;
         readonly Settings settings;
         SettingsPanel options;
@@ -29,6 +30,7 @@ namespace WinMira
         Rectangle restoreBounds;
         Size surfaceSize;
         int appliedBrightness;
+        int? previewBrightness;
 
         public VideoForm(Settings settings)
         {
@@ -70,12 +72,21 @@ namespace WinMira
             body = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             body.Controls.Add(display); body.Controls.Add(waiting);
             waiting.BringToFront();
+            notice = new Label { Visible = false, AutoEllipsis = true, ForeColor = Color.White, BackColor = Color.FromArgb(24, 39, 55),
+                Height = ScalePx(36), RightToLeft = RightToLeft.Yes, TextAlign = ContentAlignment.MiddleCenter };
+            body.Controls.Add(notice);
+            noticeTimer = new Timer { Interval = 5500 };
+            noticeTimer.Tick += (_, __) => { notice.Hide(); noticeTimer.Stop(); };
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, ScalePx(48)));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.Controls.Add(bar, 0, 0); layout.Controls.Add(body, 0, 1);
             Controls.Add(layout);
-            body.Resize += (_, __) => PositionSettings();
+            body.Resize += (_, __) =>
+            {
+                PositionSettings();
+                notice.SetBounds(0, Math.Max(0, body.ClientSize.Height - notice.Height), body.ClientSize.Width, notice.Height);
+            };
             ClientSize = new Size(settings.RememberSize ? settings.WindowWidth : 410, settings.RememberSize ? settings.WindowHeight : 690);
             var area = Screen.PrimaryScreen.WorkingArea;
             Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
@@ -133,7 +144,7 @@ namespace WinMira
         void PositionSettings()
         {
             if (options == null) return;
-            int width = Math.Min(body.ClientSize.Width, ScalePx(320));
+            int width = Math.Min(body.ClientSize.Width, ScalePx(370));
             options.SetBounds(body.ClientSize.Width - width, 0, width, body.ClientSize.Height);
         }
 
@@ -167,6 +178,15 @@ namespace WinMira
             title.Text = text;
             title.ForeColor = error ? Color.FromArgb(255, 185, 162) : ForeColor;
             detail.Text = message ?? "افتح Smart View على هاتفك، ثم اختر اسم هذا الحاسوب.";
+        }
+
+        public void SetNotice(string message)
+        {
+            notice.Text = message;
+            notice.Show();
+            notice.BringToFront();
+            noticeTimer.Stop();
+            noticeTimer.Start();
         }
 
         public void BackToIdle()
@@ -226,14 +246,27 @@ namespace WinMira
         public void Detach()
         {
             hasVideo = false;
-            if (player != null) player.PlaybackSession.NaturalVideoSizeChanged -= NaturalSizeChanged;
-            if (sprite != null) sprite.Brush = null;
-            if (correction != null) { correction.Dispose(); correction = null; }
-            if (surfaceBrush != null) { surfaceBrush.Dispose(); surfaceBrush = null; }
-            if (surface != null) { surface.Dispose(); surface = null; }
+            var previous = player;
             player = null;
+            if (previous != null)
+            {
+                try { previous.PlaybackSession.NaturalVideoSizeChanged -= NaturalSizeChanged; }
+                catch (Exception error) { Log.Write("detach playback session: " + error.Message); }
+            }
+            if (sprite != null) sprite.Brush = null;
+            DisposeSurface(ref correction);
+            DisposeSurface(ref surfaceBrush);
+            DisposeSurface(ref surface);
             surfaceSize = Size.Empty;
             appliedBrightness = 0;
+        }
+
+        static void DisposeSurface<T>(ref T item) where T : class, IDisposable
+        {
+            if (item == null) return;
+            try { item.Dispose(); }
+            catch (Exception error) { Log.Write("dispose video surface: " + error.Message); }
+            finally { item = null; }
         }
 
         internal void SetMute(bool muted)
@@ -241,17 +274,24 @@ namespace WinMira
             if (player != null) player.IsMuted = muted;
         }
 
+        internal void PreviewBrightness(int? brightness)
+        {
+            previewBrightness = brightness;
+            UpdateBrightness();
+        }
+
         internal void UpdateBrightness()
         {
-            if (surfaceBrush == null || appliedBrightness == settings.Brightness) return;
+            int brightness = previewBrightness ?? settings.Brightness;
+            if (surfaceBrush == null || appliedBrightness == brightness) return;
             sprite.Brush = surfaceBrush;
             if (correction != null) { correction.Dispose(); correction = null; }
-            if (settings.Brightness == 100) { appliedBrightness = 100; return; }
+            if (brightness == 100) { appliedBrightness = 100; return; }
             try
             {
-                correction = BrightnessEffect.Create(compositor, surfaceBrush, settings.Brightness / 100f);
+                correction = BrightnessEffect.Create(compositor, surfaceBrush, brightness / 100f);
                 sprite.Brush = correction;
-                appliedBrightness = settings.Brightness;
+                appliedBrightness = brightness;
             }
             catch (Exception error) { Log.Write("brightness effect: " + error.Message); }
         }
@@ -278,8 +318,8 @@ namespace WinMira
                 inset.LeftInset = inset.RightInset = clip;
                 sprite.Size = new Vector2(bounds.Width, bounds.Height);
                 sprite.Offset = new Vector3(bounds.Left, 0, 0);
-                int surfaceHeight = Math.Max(540, Math.Min(2160, height));
-                var requestedSize = new Size(Math.Max(1, (int)Math.Round(surfaceHeight * ratio)), surfaceHeight);
+                int naturalWidth = (int)playback.NaturalVideoWidth, naturalHeight = (int)playback.NaturalVideoHeight;
+                var requestedSize = naturalWidth > 0 && naturalHeight > 0 ? new Size(naturalWidth, naturalHeight) : new Size(1280, 720);
                 if (requestedSize != surfaceSize)
                 {
                     player.SetSurfaceSize(new Windows.Foundation.Size(requestedSize.Width, requestedSize.Height));
@@ -333,6 +373,7 @@ namespace WinMira
         public void CloseForReal()
         {
             allowClose = true;
+            noticeTimer.Dispose();
             SaveDimensions();
             Detach();
             if (target != null) { target.Root = null; target.Dispose(); }

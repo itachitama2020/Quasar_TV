@@ -23,8 +23,8 @@ using Windows.UI.Composition.Desktop;
 [assembly: AssemblyCopyright("مبني على WinMira © 2026 AldoTN · GPL-3.0-or-later")]
 [assembly: AssemblyDescription("كوازار لعرض شاشة الهاتف لاسلكيًا")]
 [assembly: AssemblyProduct("Quasar_TV")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace WinMira
 {
@@ -33,6 +33,7 @@ namespace WinMira
         [STAThread]
         static int Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "--apply-update") return UpdateClient.Apply(args);
             NativeMethods.SetProcessDPIAware();
             // Avoid background collection while the app is waiting for a cast.
             System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.Batch;
@@ -439,20 +440,33 @@ namespace WinMira
         readonly VideoForm video;
         InlinePrompt prompt;
         SettingsPanel settingsPanel;
+        UpdateClient availableUpdate;
         RegisteredWaitHandle secondLaunch;
         readonly Worker worker;
         MediaPlayer player;
         volatile bool exiting;
         string readyName;      // null while not listening
         readonly System.Windows.Forms.Timer trimTimer;
+        readonly System.Windows.Forms.Timer playbackCheck;
+        readonly PlaybackHealth playbackHealth = new PlaybackHealth();
+        int playbackId;
+        bool stabilityRequested;
 
         // worker thread
         MiracastReceiver receiver;
         MiracastReceiverSession session;
+        int sessionId, connectionId;
+        Windows.Foundation.TypedEventHandler<MiracastReceiverSession, MiracastReceiverConnectionCreatedEventArgs> connectionCreated;
+        Windows.Foundation.TypedEventHandler<MiracastReceiverSession, MiracastReceiverMediaSourceCreatedEventArgs> mediaSourceCreated;
+        Windows.Foundation.TypedEventHandler<MiracastReceiverSession, MiracastReceiverDisconnectedEventArgs> disconnected;
         MiracastReceiverConnection connection;
+        DateTime preferStableUntil;
+        bool receiverSettingsPending;
         bool mediaActive;
         bool approved;
         Windows.Media.Core.MediaSource pendingSource;     // video that arrived before approve
+        MiracastReceiverConnection earlyConnection;
+        Windows.Media.Core.MediaSource earlySource;
         System.Threading.Timer deadTimer;
         System.Threading.Timer listenCheck;
         string lastProblem;    // already reported
@@ -469,6 +483,8 @@ namespace WinMira
             try { settings.Save(); } catch (Exception ex) { Log.Write("settings save failed: " + ex.Message); }
 
             worker = new Worker();
+            playbackCheck = new System.Windows.Forms.Timer { Interval = 1000 };
+            playbackCheck.Tick += (_, __) => CheckPlayback();
 
             video = new VideoForm(settings);
             video.EndRequested += () => worker.Post("end cast", EndConnection);
@@ -590,7 +606,7 @@ namespace WinMira
                 worker.Post("wifi restart", () =>
                 {
                     restartPending = false;
-                    if (!exiting && !wifiOff && connection == null) StartNewSession();
+                    if (!exiting && !wifiOff && connection == null && !ApplyPendingReceiverSettings()) StartNewSession();
                 });
                 ReportIfStuck("wifi restart");
             }, null, 5000, Timeout.Infinite); // toggling again re-arms it
@@ -609,6 +625,12 @@ namespace WinMira
             AuthMode mode = settings.Auth;
             s.AuthorizationMethod = mode == AuthMode.Pin ? MiracastReceiverAuthorizationMethod.PinDisplayRequired
                 : MiracastReceiverAuthorizationMethod.None; // approve is handled by the app
+            try
+            {
+                var current = receiver.GetCurrentSettings();
+                if (current.FriendlyName == s.FriendlyName && current.AuthorizationMethod == s.AuthorizationMethod) return;
+            }
+            catch (Exception ex) { Log.Write("read receiver settings: " + ex.Message); }
             MiracastReceiverApplySettingsResult r = receiver.DisconnectAllAndApplySettings(s);
             if (r.Status != MiracastReceiverApplySettingsStatus.Success)
                 Log.Write("apply settings (name=\"" + s.FriendlyName + "\", auth=" + mode + "): " + r.Status + ErrText(r.ExtendedError));
@@ -620,12 +642,16 @@ namespace WinMira
             DropConnection();
             CloseSession();
 
+            int id = sessionId;
             MiracastReceiverSession s = receiver.CreateSession(null);
             s.AllowConnectionTakeover = true;
             s.MaxSimultaneousConnections = 1;
-            s.ConnectionCreated += OnConnectionCreated;
-            s.MediaSourceCreated += OnMediaSourceCreated;
-            s.Disconnected += OnDisconnected;
+            connectionCreated = (_, args) => OnConnectionCreated(id, args);
+            mediaSourceCreated = (_, args) => OnMediaSourceCreated(id, args);
+            disconnected = (_, args) => OnDisconnected(id, args);
+            s.ConnectionCreated += connectionCreated;
+            s.MediaSourceCreated += mediaSourceCreated;
+            s.Disconnected += disconnected;
             session = s;
 
             lastStartTick = Environment.TickCount;
@@ -649,20 +675,36 @@ namespace WinMira
 
         void CloseSession()
         {
+            System.Threading.Interlocked.Increment(ref sessionId);
+            earlyConnection = null;
+            earlySource = null;
             if (session == null) return;
-            try { session.Dispose(); } catch (Exception ex) { Log.Write("session dispose: " + ex.Message); }
+            var previous = session;
             session = null;
+            try
+            {
+                previous.ConnectionCreated -= connectionCreated;
+                previous.MediaSourceCreated -= mediaSourceCreated;
+                previous.Disconnected -= disconnected;
+            }
+            catch (Exception ex) { Log.Write("session unsubscribe: " + ex.Message); }
+            try { previous.Dispose(); } catch (Exception ex) { Log.Write("session dispose: " + ex.Message); }
         }
 
         // stop video and prompt, drop the connection, keep the session
-        void DropConnection()
+        void DropConnection(bool showReady = true)
         {
+            System.Threading.Interlocked.Increment(ref connectionId);
             Watchdog.SetActive(false);
             StopDeadTimer();
             mediaActive = false;
             approved = false;
             pendingSource = null;
-            Ui("stop video", StopVideoAndPrompt);
+            int stopped = connectionId;
+            Ui("stop video", () =>
+            {
+                if (stopped == System.Threading.Volatile.Read(ref connectionId)) StopVideoAndPrompt(showReady);
+            });
             if (connection != null)
             {
                 MiracastReceiverConnection c = connection;
@@ -675,6 +717,12 @@ namespace WinMira
         void EndConnection()
         {
             DropConnection();
+            if (ApplyPendingReceiverSettings()) return;
+            ScheduleListenCheck();
+        }
+
+        void ScheduleListenCheck()
+        {
             if (listenCheck != null) listenCheck.Dispose();
             listenCheck = new System.Threading.Timer(_ => worker.Post("listen check", () =>
             {
@@ -686,6 +734,17 @@ namespace WinMira
                     StartNewSession();
                 }
             }), null, 3000, Timeout.Infinite);
+        }
+
+        bool ApplyPendingReceiverSettings()
+        {
+            if (!receiverSettingsPending || receiver == null || exiting || wifiOff) return false;
+            receiverSettingsPending = false;
+            CloseSession();
+            try { ApplySettings(); }
+            catch (Exception ex) { Log.Write("apply receiver settings: " + ex); }
+            StartNewSession();
+            return true;
         }
 
         // drop a connection that never sends video
@@ -746,28 +805,28 @@ namespace WinMira
             }
         }
 
-        void OnConnectionCreated(MiracastReceiverSession sender, MiracastReceiverConnectionCreatedEventArgs args)
+        void OnConnectionCreated(int sessionToken, MiracastReceiverConnectionCreatedEventArgs args)
         {
+            if (sessionToken != System.Threading.Volatile.Read(ref sessionId)) return;
             MiracastReceiverConnection conn = args.Connection;
             string pin = args.Pin;
-            string name = TransmitterName(conn);
-            string mac = TransmitterMac(conn);
-            bool ask = settings.Auth == AuthMode.Approve;
-
-            if (settings.IsBlocked(mac))
-            {
-                Log.Write("refused blocked device " + name + " (" + mac + ")");
-                worker.Post("refuse blocked", () =>
-                {
-                    try { conn.Disconnect(MiracastReceiverDisconnectReason.ConnectionNotAccepted); } catch (Exception ex) { Log.Write("refuse disconnect: " + ex.Message); }
-                });
-                return;
-            }
-            Log.Write("connection from " + name + " (" + mac + ")" + (ask ? " (asking to approve)" : string.IsNullOrEmpty(pin) ? " (no PIN)" : " (PIN)"));
 
             worker.Post("connection created", () =>
             {
-                if (sender != session) { DropStale(conn, "connection"); return; }
+                if (sessionToken != sessionId) return;
+                if (SameConnection(conn, connection)) return;
+                string name = TransmitterName(conn);
+                string mac = TransmitterMac(conn);
+                bool ask = settings.Auth == AuthMode.Approve;
+                if (settings.IsBlocked(mac))
+                {
+                    Log.Write("refused blocked device " + name);
+                    try { conn.Disconnect(MiracastReceiverDisconnectReason.ConnectionNotAccepted); } catch (Exception ex) { Log.Write("refuse disconnect: " + ex.Message); }
+                    return;
+                }
+                Log.Write("connection from " + name + (ask ? " (approval)" : string.IsNullOrEmpty(pin) ? " (no PIN)" : " (PIN)"));
+                int id = System.Threading.Interlocked.Increment(ref connectionId);
+                bool replacing = connection != null;
                 connection = conn;
                 Watchdog.SetActive(true);
                 mediaActive = false;
@@ -776,16 +835,17 @@ namespace WinMira
                 try { conn.InputDevices.Keyboard.TransmitInput = false; } catch { }
                 bool needsPin = !ask && !string.IsNullOrEmpty(pin);
                 StartDeadTimer(conn, ask || needsPin ? PinSeconds * 1000 : 30000);
+                if (replacing) Ui("replace cast", () => { if (IsCurrentConnection(id)) StopVideoAndPrompt(false); });
 
                 if (ask)
                 {
-                    // confirmconnection needs the connect app, so hold the video until approve
                     Ui("approve prompt", () =>
                     {
+                        if (!IsCurrentConnection(id)) return;
                         var panel = Prompt;
                         panel.ShowApprove(name, mac, ok => worker.Post(ok ? "approve" : "decline", () =>
                     {
-                        if (conn != connection) return;
+                        if (id != connectionId) return;
                         Log.Write(ok ? "approved " + name : "declined " + name);
                         if (ok)
                         {
@@ -794,8 +854,9 @@ namespace WinMira
                             {
                                 Windows.Media.Core.MediaSource src = pendingSource;
                                 pendingSource = null;
-                                Ui("start video", () => StartVideo(src, name));
+                                QueueVideo(src, conn, name);
                             }
+                            else StartDeadTimer(conn, 30000);
                             return;
                         }
                         try { conn.Disconnect(MiracastReceiverDisconnectReason.ConnectionNotAccepted); } catch (Exception ex) { Log.Write("decline disconnect: " + ex.Message); }
@@ -807,89 +868,207 @@ namespace WinMira
                 }
                 if (needsPin)
                 {
-                    // the popup and the not connected screen count down together
                     int deadline = Environment.TickCount + PinSeconds * 1000;
                     Ui("pin prompt", () =>
                     {
+                        if (!IsCurrentConnection(id)) return;
                         var panel = Prompt;
                         panel.ShowPin(name, mac, pin, deadline);
                         video.ShowPrompt(panel);
                     });
                 }
-                else Ui("status", () => SetStatus("جارٍ الاتصال بـ " + name));
+                else Ui("status", () => { if (IsCurrentConnection(id)) SetStatus("جارٍ الاتصال بـ " + name); });
+                if (SameConnection(conn, earlyConnection))
+                {
+                    if (approved) QueueVideo(earlySource, conn, name);
+                    else pendingSource = earlySource;
+                }
+                earlyConnection = null;
+                earlySource = null;
             });
         }
 
-        void OnMediaSourceCreated(MiracastReceiverSession sender, MiracastReceiverMediaSourceCreatedEventArgs args)
+        void OnMediaSourceCreated(int sessionToken, MiracastReceiverMediaSourceCreatedEventArgs args)
         {
+            if (sessionToken != System.Threading.Volatile.Read(ref sessionId)) return;
             Windows.Media.Core.MediaSource source = args.MediaSource;
             MiracastReceiverConnection conn = args.Connection;
-            string name = TransmitterName(conn);
             worker.Post("media source", () =>
             {
-                if (sender != session) { DropStale(conn, "media source"); return; }
-                StopDeadTimer();
-                mediaActive = true;
-                if (connection == null) { connection = conn; Watchdog.SetActive(true); }
+                if (sessionToken != sessionId) return;
+                if (connection == null)
+                {
+                    earlyConnection = conn;
+                    earlySource = source;
+                    return;
+                }
+                if (!SameConnection(conn, connection)) return;
                 if (!approved)
                 {
                     pendingSource = source;
                     return;
                 }
-                Ui("start video", () => StartVideo(source, name));
+                QueueVideo(source, connection, TransmitterName(connection));
             });
         }
 
-        void OnDisconnected(MiracastReceiverSession sender, MiracastReceiverDisconnectedEventArgs args)
+        void OnDisconnected(int sessionToken, MiracastReceiverDisconnectedEventArgs args)
         {
             MiracastReceiverConnection gone = args.Connection;
-            Log.Write("disconnected");
             worker.Post("disconnected", () =>
             {
-                if (sender != session) { Log.Write("(disconnect from an old session, ignored)"); return; }
-                if (gone != null && connection != null && gone != connection) { Log.Write("(an older connection ended, current one kept)"); return; }
+                if (sessionToken != sessionId || connection == null || (gone != null && !SameConnection(gone, connection))) return;
+                Log.Write("disconnected");
                 connection = null; // already gone
                 EndConnection();
             });
         }
 
-        // event from a replaced session, drop it so the sender retries
-        void DropStale(MiracastReceiverConnection conn, string what)
+        static bool SameConnection(MiracastReceiverConnection left, MiracastReceiverConnection right)
         {
-            Log.Write(what + " arrived on an old session, dropping it so the device retries");
-            try { conn.Disconnect(MiracastReceiverDisconnectReason.Finished); } catch { }
+            if (left == null || right == null) return false;
+            if (ReferenceEquals(left, right)) return true;
+            IntPtr a = IntPtr.Zero, b = IntPtr.Zero;
+            try
+            {
+                a = Marshal.GetIUnknownForObject(left);
+                b = Marshal.GetIUnknownForObject(right);
+                return a == b;
+            }
+            finally
+            {
+                if (a != IntPtr.Zero) Marshal.Release(a);
+                if (b != IntPtr.Zero) Marshal.Release(b);
+            }
+        }
+
+        bool IsCurrentConnection(int id) { return id == System.Threading.Volatile.Read(ref connectionId); }
+
+        void QueueVideo(Windows.Media.Core.MediaSource source, MiracastReceiverConnection conn, string name)
+        {
+            StopDeadTimer();
+            mediaActive = true;
+            int id = connectionId;
+            bool stable = DateTime.UtcNow < preferStableUntil;
+            Ui("start video", () => { if (IsCurrentConnection(id)) StartVideo(source, conn, name, id, stable); });
         }
 
         // ui thread
 
-        void StartVideo(Windows.Media.Core.MediaSource source, string name)
+        void StartVideo(Windows.Media.Core.MediaSource source, MiracastReceiverConnection conn, string name, int id, bool stable)
         {
             if (prompt != null) prompt.Finish();
             StopVideo();
 
-            player = new MediaPlayer();
-            player.CommandManager.IsEnabled = false; // no media overlay or media keys
-            player.RealTimePlayback = true;
-            player.AutoPlay = true;
-            player.MediaFailed += (p, f) => Log.Write("media failed: " + f.Error + " " + f.ErrorMessage + ErrText(f.ExtendedErrorCode));
-            player.PlaybackSession.NaturalVideoSizeChanged += (ps, o) => Log.Write("video: " + ps.NaturalVideoWidth + "x" + ps.NaturalVideoHeight);
-            player.Source = source;
-            Watchdog.UiOp = "start video: attach";
-            video.Attach(player, name);
-            Watchdog.UiOp = "start video: show";
-            video.ShowVideo();
-            Watchdog.UiOp = "start video: play";
-            player.Play();
-            SetStatus("يعرض شاشة " + name);
+            try
+            {
+                var current = new MediaPlayer();
+                player = current;
+                playbackId = id;
+                stabilityRequested = false;
+                playbackHealth.Reset(Environment.TickCount);
+                current.CommandManager.IsEnabled = false;
+                current.RealTimePlayback = true;
+                current.MediaFailed += (_, error) =>
+                {
+                    string reason = error.Error + " " + error.ErrorMessage + ErrText(error.ExtendedErrorCode);
+                    Ui("media failed", () => { if (ReferenceEquals(current, player)) RecoverPlayback(id, reason); });
+                };
+                current.MediaEnded += (_, __) => Ui("media ended", () =>
+                {
+                    if (ReferenceEquals(current, player) && IsCurrentConnection(id)) RecoverPlayback(id, "stream ended");
+                });
+                current.PlaybackSession.NaturalVideoSizeChanged += (ps, _) => Log.Write("video: " + ps.NaturalVideoWidth + "x" + ps.NaturalVideoHeight);
+                current.Source = source;
+                video.Attach(current, name);
+                video.ShowVideo();
+                current.Play();
+                playbackCheck.Start();
+                if (stable) RequestStableVideo(conn, id);
+            }
+            catch (Exception error) { RecoverPlayback(id, "media startup: " + error); }
+        }
+
+        void RequestStableVideo(MiracastReceiverConnection conn, int id)
+        {
+            if (stabilityRequested) return;
+            stabilityRequested = true;
+            try
+            {
+                var stream = conn.StreamControl;
+                var request = stream.GetVideoStreamSettingsAsync();
+                request.Completed = (read, state) => Ui("stream quality", () =>
+                {
+                    if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
+                    if (state != Windows.Foundation.AsyncStatus.Completed) { Log.Write("read stream format: " + state); return; }
+                    var format = read.GetResults();
+                    Windows.Graphics.SizeInt32 size;
+                    int rate;
+                    if (!PlaybackHealth.Reduce(format.Size, format.Bitrate, out size, out rate)) return;
+                    format.Size = size;
+                    format.Bitrate = rate;
+                    var change = stream.SuggestVideoStreamSettingsAsync(format);
+                    change.Completed = (_, outcome) =>
+                    {
+                        if (!exiting && IsCurrentConnection(id)) Log.Write("stable video suggestion " + size + ", " + rate + " bps: " + outcome);
+                    };
+                });
+            }
+            catch (Exception error)
+            {
+                if (!exiting && IsCurrentConnection(id)) Log.Write("stable video suggestion: " + error.Message);
+            }
+        }
+
+        void CheckPlayback()
+        {
+            if (player == null || !IsCurrentConnection(playbackId)) return;
+            try
+            {
+                var playback = player.PlaybackSession;
+                var result = playbackHealth.Observe(Environment.TickCount, playback.PlaybackState, playback.Position);
+                if (result == PlaybackCondition.Stalled) RecoverPlayback(playbackId, "playback stopped progressing");
+                else if (result == PlaybackCondition.Slow && !stabilityRequested)
+                {
+                    int id = playbackId;
+                    worker.Post("stream quality", () =>
+                    {
+                        if (id != connectionId || connection == null) return;
+                        var current = connection;
+                        Ui("stream quality", () =>
+                        {
+                            if (player != null && playbackId == id && IsCurrentConnection(id)) RequestStableVideo(current, id);
+                        });
+                    });
+                }
+            }
+            catch (Exception error) { RecoverPlayback(playbackId, "playback status: " + error.Message); }
+        }
+
+        void RecoverPlayback(int id, string reason)
+        {
+            if (exiting || !IsCurrentConnection(id)) return;
+            Log.Write("recovering video: " + reason);
+            StopVideo();
+            SetStatus("تعطّل بث الهاتف", "أُعيد تجهيز المستقبل. اختر اسم الحاسوب مرة أخرى من Smart View.", true);
+            worker.Post("recover playback", () =>
+            {
+                if (id != connectionId || connection == null || exiting) return;
+                preferStableUntil = DateTime.UtcNow.AddMinutes(15);
+                DropConnection(false);
+                if (!ApplyPendingReceiverSettings()) ScheduleListenCheck();
+            });
         }
 
         void StopVideo()
         {
+            playbackCheck.Stop();
             video.Detach();
             if (player == null) return;
-            video.BackToIdle();
-            try { player.Pause(); player.Source = null; player.Dispose(); } catch (Exception ex) { Log.Write("player dispose: " + ex.Message); }
+            var previous = player;
             player = null;
+            video.BackToIdle();
+            try { previous.Dispose(); } catch (Exception ex) { Log.Write("player dispose: " + ex.Message); }
             TrimSoon();
         }
 
@@ -899,11 +1078,11 @@ namespace WinMira
             trimTimer.Start();
         }
 
-        void StopVideoAndPrompt()
+        void StopVideoAndPrompt(bool showReady = true)
         {
             if (prompt != null) prompt.Cancel();
             StopVideo();
-            if (readyName != null) SetReady(readyName); // back to waiting
+            if (showReady && readyName != null) SetReady(readyName);
         }
 
         // made on demand, disposed when closed
@@ -930,22 +1109,31 @@ namespace WinMira
             if (player != null) video.ShowVideo(); else video.ShowIdle();
         }
 
-        // restarts the receiver only if name or mode changed
-        void ApplyChanges(string name, AuthMode mode, List<BlockedDevice> blockedList)
+        bool ApplyChanges(Settings changes, bool startWithWindows)
         {
-            bool restart = name != settings.Name || mode != settings.Auth;
-            settings.Name = name;
-            settings.Auth = mode;
-            settings.BlockedList = blockedList;
-            try { settings.Save(); } catch (Exception ex) { Log.Write("settings save failed: " + ex.Message); }
-            if (!restart) return;
-            worker.Post("apply new settings", () =>
+            bool receiverChanged = changes.DisplayName != settings.DisplayName || changes.Auth != settings.Auth;
+            try { changes.Save(); }
+            catch (Exception ex) { Log.Write("settings save failed: " + ex.Message); return false; }
+            settings.Name = changes.Name;
+            settings.Auth = changes.Auth;
+            settings.BlockedList = changes.BlockedList;
+            settings.OnTop = changes.OnTop;
+            settings.LockSize = changes.LockSize;
+            settings.RememberSize = changes.RememberSize;
+            settings.FitPortrait = changes.FitPortrait;
+            settings.Muted = changes.Muted;
+            settings.Brightness = changes.Brightness;
+            if (!Startup.InTempFolder && startWithWindows != Settings.StartWithWindows) Settings.StartWithWindows = startWithWindows;
+            video.PreviewBrightness(null);
+            video.ApplyWindowOptions();
+            video.SetMute(settings.Muted);
+            if (receiverChanged) worker.Post("apply new settings", () =>
             {
-                if (receiver == null) return;
-                DropConnection();
-                ApplySettings();
-                StartNewSession();
+                receiverSettingsPending = true;
+                if (connection == null) ApplyPendingReceiverSettings();
+                else Ui("receiver settings pending", () => video.SetNotice("سيُطبّق اسم المستقبل وطريقة الاتصال بعد انتهاء البث."));
             });
+            return true;
         }
 
         void OpenSettings()
@@ -953,15 +1141,40 @@ namespace WinMira
             if (settingsPanel == null)
             {
                 settingsPanel = new SettingsPanel(settings);
-                settingsPanel.Saved += ApplyChanges;
-                settingsPanel.DisplayChanged += () =>
-                {
-                    video.ApplyWindowOptions();
-                    video.SetMute(settings.Muted);
-                    try { settings.Save(); } catch (Exception ex) { Log.Write("settings save failed: " + ex.Message); }
-                };
+                settingsPanel.SaveRequested = ApplyChanges;
+                settingsPanel.PreviewBrightness += video.PreviewBrightness;
+                settingsPanel.UpdateRequested += UpdateApplication;
             }
             video.ToggleSettings(settingsPanel);
+        }
+
+        async void UpdateApplication()
+        {
+            bool installing = availableUpdate != null;
+            settingsPanel.SetUpdateState(installing ? "جارٍ تنزيل التحديث والتحقق منه…" : "جارٍ التحقق من GitHub…", installing, true);
+            try
+            {
+                if (installing)
+                {
+                    await availableUpdate.Prepare(Application.ExecutablePath);
+                    if (!exiting) ExitApp();
+                }
+                else
+                {
+                    availableUpdate = await UpdateClient.Check();
+                    if (exiting) return;
+                    settingsPanel.SetUpdateState(availableUpdate == null ? "تستخدم أحدث نسخة." : "يتوفر الإصدار " + availableUpdate.Version,
+                        availableUpdate != null, false);
+                }
+            }
+            catch (Exception error)
+            {
+                Log.Write("update: " + error);
+                if (exiting) return;
+                availableUpdate = null;
+                settingsPanel.SetUpdateState(installing ? "تعذّر تثبيت التحديث. تحقّق مجددًا وحاول مرة أخرى."
+                    : "تعذّر التحقق من التحديث. تأكّد من اتصال الإنترنت وحاول مجددًا.", false, false);
+            }
         }
 
         void ExitApp()
@@ -970,6 +1183,7 @@ namespace WinMira
             exiting = true;
             if (secondLaunch != null) secondLaunch.Unregister(null);
             StopVideoAndPrompt();
+            playbackCheck.Dispose();
             var done = new ManualResetEvent(false);
             worker.Post("exit", () =>
             {

@@ -23,8 +23,8 @@ using Windows.UI.Composition.Desktop;
 [assembly: AssemblyCopyright("مبني على WinMira © 2026 AldoTN · GPL-3.0-or-later")]
 [assembly: AssemblyDescription("كوازار لعرض شاشة الهاتف لاسلكيًا")]
 [assembly: AssemblyProduct("Quasar_TV")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace WinMira
 {
@@ -1028,39 +1028,26 @@ namespace WinMira
             {
                 var stream = playbackConnection.StreamControl;
                 var request = stream.GetVideoStreamSettingsAsync();
-                request.Completed = (read, state) => Ui("stream quality", () =>
+                request.Completed = (_, state) => Ui("stream quality", () =>
                 {
                     if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
-                    qualityPending = false;
-                    if (state != Windows.Foundation.AsyncStatus.Completed || desiredQuality != candidate) return;
-                    try
+                    if (desiredQuality != candidate) { qualityPending = false; return; }
+                    MiracastReceiverVideoStreamSettings format = null;
+                    if (state == Windows.Foundation.AsyncStatus.Completed)
                     {
-                        var format = read.GetResults();
-                        if (format.Size.Width <= 0 || format.Size.Height <= 0) return;
-                        if (originalFormat.Width == 0) { originalFormat = format.Size; originalBitrate = format.Bitrate; }
-                        Windows.Graphics.SizeInt32 size;
-                        int rate;
-                        if (!PlaybackHealth.LimitFormat(originalFormat, originalBitrate, candidate, out size, out rate)) return;
-                        if (format.Size.Width == size.Width && format.Size.Height == size.Height && format.Bitrate == rate)
-                        {
-                            requestedQuality = candidate;
-                            Log.Write("video already within " + candidate + ": " + format.Size.Width + "x" + format.Size.Height);
-                            return;
-                        }
-                        format.Size = size;
-                        format.Bitrate = rate;
-                        var change = stream.SuggestVideoStreamSettingsAsync(format);
-                        qualityPending = true;
-                        change.Completed = (_, outcome) => Ui("quality response", () =>
-                        {
-                            if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
-                            qualityPending = false;
-                            Log.Write("video quality suggestion " + candidate + " " + size.Width + "x" + size.Height + ", " + rate + " bps: " + outcome);
-                            if (outcome != Windows.Foundation.AsyncStatus.Completed) return;
-                            requestedQuality = candidate;
-                        });
+                        try { format = request.GetResults(); }
+                        catch (Exception error) { Log.Write("read async stream format: " + error.Message); }
                     }
-                    catch (Exception error) { qualityPending = false; Log.Write("video quality suggestion: " + error.Message); }
+                    if (format != null) { ApplyVideoQuality(id, candidate, stream, format); return; }
+
+                    // Windows may return no format through the async accessor. The synchronous accessor can block.
+                    ThreadPool.QueueUserWorkItem(stateObject =>
+                    {
+                        MiracastReceiverVideoStreamSettings fallback = null;
+                        try { fallback = stream.GetVideoStreamSettings(); }
+                        catch (Exception error) { Log.Write("read stream format: " + error.Message); }
+                        Ui("stream quality fallback", () => ApplyVideoQuality(id, candidate, stream, fallback));
+                    });
                 });
             }
             catch (Exception error)
@@ -1068,6 +1055,44 @@ namespace WinMira
                 qualityPending = false;
                 if (!exiting && IsCurrentConnection(id)) Log.Write("video quality request: " + error.Message);
             }
+        }
+
+        void ApplyVideoQuality(int id, StreamQuality candidate, MiracastReceiverStreamControl stream, MiracastReceiverVideoStreamSettings format)
+        {
+            if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
+            qualityPending = false;
+            if (desiredQuality != candidate) return;
+            if (format == null)
+            {
+                if (qualityAttempts == 4) Log.Write("Windows exposes no adjustable Miracast stream format; kept the received resolution");
+                return;
+            }
+            try
+            {
+                if (format.Size.Width <= 0 || format.Size.Height <= 0) return;
+                if (originalFormat.Width == 0) { originalFormat = format.Size; originalBitrate = format.Bitrate; }
+                Windows.Graphics.SizeInt32 size;
+                int rate;
+                if (!PlaybackHealth.LimitFormat(originalFormat, originalBitrate, candidate, out size, out rate)) return;
+                if (format.Size.Width == size.Width && format.Size.Height == size.Height && format.Bitrate == rate)
+                {
+                    requestedQuality = candidate;
+                    Log.Write("video already within " + candidate + ": " + format.Size.Width + "x" + format.Size.Height);
+                    return;
+                }
+                format.Size = size;
+                format.Bitrate = rate;
+                var change = stream.SuggestVideoStreamSettingsAsync(format);
+                qualityPending = true;
+                change.Completed = (_, outcome) => Ui("quality response", () =>
+                {
+                    if (player == null || playbackId != id || !IsCurrentConnection(id)) return;
+                    qualityPending = false;
+                    Log.Write("video quality suggestion " + candidate + " " + size.Width + "x" + size.Height + ", " + rate + " bps: " + outcome);
+                    if (outcome == Windows.Foundation.AsyncStatus.Completed) requestedQuality = candidate;
+                });
+            }
+            catch (Exception error) { qualityPending = false; Log.Write("video quality suggestion: " + error.Message); }
         }
 
         void CheckPlayback()
@@ -1178,6 +1203,12 @@ namespace WinMira
             {
                 desiredQuality = changes.Quality;
                 qualityAttempts = 0;
+                try
+                {
+                    var playback = player.PlaybackSession;
+                    settingsPanel.SetIncomingResolution(playback.NaturalVideoWidth, playback.NaturalVideoHeight);
+                }
+                catch (Exception error) { Log.Write("resolution display: " + error.Message); }
             }
             if (receiverChanged) worker.Post("apply new settings", () =>
             {

@@ -10,8 +10,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("فريق كوازار للبرمجة")]
 [assembly: AssemblyProduct("Quasar_TV")]
 [assembly: AssemblyCopyright("مبني على WinMira © 2026 AldoTN · GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 internal static class Installer
 {

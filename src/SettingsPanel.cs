@@ -225,8 +225,12 @@ namespace WinMira
 
         internal void SetIncomingResolution(uint width, uint height)
         {
-            receivedFormat.Text = width > 0 && height > 0 ? "الدقّة المستلمة " + Math.Min(width, height) + "p (" + width + "×" + height + ")"
-                : "تظهر دقّة الفيديو المستلمة عند الاتصال.";
+            if (width == 0 || height == 0) { receivedFormat.Text = "تظهر دقّة الفيديو المستلمة عند الاتصال."; return; }
+            var localSize = VideoForm.RenderSurfaceSize((int)width, (int)height, settings.Quality);
+            string actual = "دقّة البث المستلم " + Math.Min(width, height) + "p (" + width + "×" + height + ")";
+            if (localSize.Width != width || localSize.Height != height)
+                actual += "\nالعرض المحلي " + Math.Min(localSize.Width, localSize.Height) + "p";
+            receivedFormat.Text = actual;
         }
 
         public bool PreFilterMessage(ref Message message)

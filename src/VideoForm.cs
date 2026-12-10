@@ -302,6 +302,15 @@ namespace WinMira
             return new RectangleF((width - scaledWidth) / 2, 0, scaledWidth, height);
         }
 
+        internal static Size RenderSurfaceSize(int naturalWidth, int naturalHeight, StreamQuality quality)
+        {
+            var natural = new Windows.Graphics.SizeInt32 { Width = naturalWidth, Height = naturalHeight };
+            Windows.Graphics.SizeInt32 local;
+            int unusedBitrate;
+            PlaybackHealth.LimitFormat(natural, 0, quality, out local, out unusedBitrate);
+            return new Size(local.Width, local.Height);
+        }
+
         void UpdateSurfaceSize()
         {
             if (player == null || display.Width <= 0 || display.Height <= 0) return;
@@ -319,7 +328,8 @@ namespace WinMira
                 sprite.Size = new Vector2(bounds.Width, bounds.Height);
                 sprite.Offset = new Vector3(bounds.Left, 0, 0);
                 int naturalWidth = (int)playback.NaturalVideoWidth, naturalHeight = (int)playback.NaturalVideoHeight;
-                var requestedSize = naturalWidth > 0 && naturalHeight > 0 ? new Size(naturalWidth, naturalHeight) : new Size(1280, 720);
+                var requestedSize = naturalWidth > 0 && naturalHeight > 0 ? RenderSurfaceSize(naturalWidth, naturalHeight, settings.Quality)
+                    : RenderSurfaceSize(1280, 720, settings.Quality);
                 if (requestedSize != surfaceSize)
                 {
                     player.SetSurfaceSize(new Windows.Foundation.Size(requestedSize.Width, requestedSize.Height));
